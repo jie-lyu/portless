@@ -64,6 +64,90 @@ function fileExists(filePath: string): boolean {
   }
 }
 
+function isWSL(): boolean {
+  if (process.platform !== "linux") return false;
+  if (process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP) return true;
+
+  for (const filePath of ["/proc/sys/kernel/osrelease", "/proc/version"]) {
+    try {
+      if (fs.readFileSync(filePath, "utf-8").toLowerCase().includes("microsoft")) {
+        return true;
+      }
+    } catch {
+      // Ignore missing proc files.
+    }
+  }
+
+  return false;
+}
+
+function isCommandNotFoundError(err: unknown): boolean {
+  return Boolean(
+    err &&
+    typeof err === "object" &&
+    "code" in err &&
+    (err as NodeJS.ErrnoException).code === "ENOENT"
+  );
+}
+
+function getCertFingerprint(caCertPath: string): string {
+  return openssl(["x509", "-in", caCertPath, "-noout", "-fingerprint", "-sha1"])
+    .trim()
+    .replace(/^.*=/, "")
+    .replace(/:/g, "")
+    .toLowerCase();
+}
+
+function storeListingHasFingerprint(storeListing: string, fingerprint: string): boolean {
+  return storeListing.replace(/\s/g, "").toLowerCase().includes(fingerprint);
+}
+
+type WindowsCertutilRunner = (args: string[], timeout?: number) => string;
+
+function execWindowsCertutil(args: string[], timeout = 30_000): string {
+  return execFileSync("certutil", args, {
+    encoding: "utf-8",
+    timeout,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+function execWindowsCertutilFromWSL(args: string[], timeout = 30_000): string {
+  const candidates = ["certutil.exe", "/mnt/c/Windows/System32/certutil.exe"];
+  let lastError: unknown;
+
+  for (const command of candidates) {
+    try {
+      return execFileSync(command, args, {
+        encoding: "utf-8",
+        timeout,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (err: unknown) {
+      if (!isCommandNotFoundError(err)) {
+        throw err;
+      }
+      lastError = err;
+    }
+  }
+
+  const detail = lastError instanceof Error ? lastError.message : "certutil.exe not found";
+  throw new Error(`Could not run Windows certutil from WSL: ${detail}`);
+}
+
+function toWindowsPathFromWSL(filePath: string): string {
+  try {
+    return execFileSync("wslpath", ["-w", filePath], {
+      encoding: "utf-8",
+      timeout: 10_000,
+      stdio: ["pipe", "pipe", "pipe"],
+    }).trim();
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not convert ${filePath} to a Windows path from WSL: ${message}`);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Windows OpenSSL configuration
 // ---------------------------------------------------------------------------
@@ -405,29 +489,30 @@ export function isCATrusted(stateDir: string): boolean {
   if (process.platform === "darwin") {
     return isCATrustedMacOS(caCertPath);
   } else if (process.platform === "linux") {
-    return isCATrustedLinux(stateDir);
+    const linuxTrusted = isCATrustedLinux(stateDir);
+    if (!isWSL()) return linuxTrusted;
+    return linuxTrusted && isCATrustedWSLHostWindows(caCertPath);
   } else if (process.platform === "win32") {
     return isCATrustedWindows(caCertPath);
   }
   return false;
 }
 
-function isCATrustedWindows(caCertPath: string): boolean {
+function isCATrustedWindows(
+  caCertPath: string,
+  runCertutil: WindowsCertutilRunner = execWindowsCertutil
+): boolean {
   try {
-    const fingerprint = openssl(["x509", "-in", caCertPath, "-noout", "-fingerprint", "-sha1"])
-      .trim()
-      .replace(/^.*=/, "")
-      .replace(/:/g, "")
-      .toLowerCase();
-    const result = execFileSync("certutil", ["-store", "-user", "Root"], {
-      encoding: "utf-8",
-      timeout: 10_000,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    return result.replace(/\s/g, "").toLowerCase().includes(fingerprint);
+    const fingerprint = getCertFingerprint(caCertPath);
+    const result = runCertutil(["-store", "-user", "Root"], 10_000);
+    return storeListingHasFingerprint(result, fingerprint);
   } catch {
     return false;
   }
+}
+
+function isCATrustedWSLHostWindows(caCertPath: string): boolean {
+  return isCATrustedWindows(caCertPath, execWindowsCertutilFromWSL);
 }
 
 function isCATrustedMacOS(caCertPath: string): boolean {
@@ -852,6 +937,18 @@ export function trustCA(stateDir: string): { trusted: boolean; error?: string } 
       const dest = path.join(config.certDir, "portless-ca.crt");
       fs.copyFileSync(caCertPath, dest);
       execFileSync(config.updateCommand, [], { stdio: "pipe", timeout: 30_000 });
+      if (isWSL()) {
+        try {
+          const windowsPath = toWindowsPathFromWSL(caCertPath);
+          execWindowsCertutilFromWSL(["-addstore", "-user", "Root", windowsPath]);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          return {
+            trusted: false,
+            error: `Linux trust succeeded, but trusting the host Windows store from WSL failed: ${message}`,
+          };
+        }
+      }
       return { trusted: true };
     } else if (process.platform === "win32") {
       execFileSync("certutil", ["-addstore", "-user", "Root", caCertPath], {
@@ -897,7 +994,7 @@ export function untrustCA(stateDir: string): { removed: boolean; error?: string 
     return { removed: true };
   }
 
-  if (!isCATrusted(stateDir)) {
+  if (process.platform !== "linux" && !isCATrusted(stateDir)) {
     return { removed: true };
   }
 
@@ -973,12 +1070,14 @@ function isCATrustedMacOSAfterAttempt(caCertPath: string): boolean {
 function untrustCALinux(stateDir: string): { removed: boolean; error?: string } {
   const errors: string[] = [];
   let deletedAny = false;
+  const caCertPath = path.join(stateDir, CA_CERT_FILE);
+  const wslHostWindowsWasTrusted = isWSL() && isCATrustedWSLHostWindows(caCertPath);
 
   for (const config of Object.values(LINUX_CA_TRUST_CONFIGS)) {
     const dest = path.join(config.certDir, "portless-ca.crt");
     try {
       if (fileExists(dest)) {
-        const ours = fs.readFileSync(path.join(stateDir, CA_CERT_FILE), "utf-8").trim();
+        const ours = fs.readFileSync(caCertPath, "utf-8").trim();
         const installed = fs.readFileSync(dest, "utf-8").trim();
         if (ours === installed) {
           fs.unlinkSync(dest);
@@ -999,7 +1098,17 @@ function untrustCALinux(stateDir: string): { removed: boolean; error?: string } 
     }
   }
 
-  if (isCATrusted(stateDir)) {
+  if (wslHostWindowsWasTrusted) {
+    const windowsResult = untrustCAWSLHostWindows(caCertPath);
+    if (!windowsResult.removed && windowsResult.error) {
+      errors.push(windowsResult.error);
+    }
+  }
+
+  const linuxStillTrusted = isCATrustedLinux(stateDir);
+  const windowsStillTrusted = wslHostWindowsWasTrusted && isCATrustedWSLHostWindows(caCertPath);
+
+  if (linuxStillTrusted || windowsStillTrusted) {
     return {
       removed: false,
       error:
@@ -1010,35 +1119,34 @@ function untrustCALinux(stateDir: string): { removed: boolean; error?: string } 
   return { removed: true };
 }
 
-function untrustCAWindows(caCertPath: string): { removed: boolean; error?: string } {
+function untrustCAWindows(
+  caCertPath: string,
+  runCertutil: WindowsCertutilRunner = execWindowsCertutil,
+  failureMessage = "certutil could not remove the portless CA from Root"
+): { removed: boolean; error?: string } {
   try {
-    const fingerprint = openssl(["x509", "-in", caCertPath, "-noout", "-fingerprint", "-sha1"])
-      .trim()
-      .replace(/^.*=/, "")
-      .replace(/:/g, "")
-      .toLowerCase();
+    const fingerprint = getCertFingerprint(caCertPath);
+    const storeListing = runCertutil(["-store", "-user", "Root"], 10_000);
 
-    const storeListing = execFileSync("certutil", ["-store", "-user", "Root"], {
-      encoding: "utf-8",
-      timeout: 10_000,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    const normalized = storeListing.replace(/\s/g, "").toLowerCase();
-    if (!normalized.includes(fingerprint)) {
+    if (!storeListingHasFingerprint(storeListing, fingerprint)) {
       return { removed: true };
     }
 
-    execFileSync("certutil", ["-delstore", "-user", "Root", "portless Local CA"], {
-      stdio: "pipe",
-      timeout: 30_000,
-    });
+    runCertutil(["-delstore", "-user", "Root", CA_COMMON_NAME]);
 
-    if (isCATrustedWindows(caCertPath)) {
-      return { removed: false, error: "certutil could not remove the portless CA from Root" };
+    if (isCATrustedWindows(caCertPath, runCertutil)) {
+      return { removed: false, error: failureMessage };
     }
     return { removed: true };
   } catch (err: unknown) {
     return { removed: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+function untrustCAWSLHostWindows(caCertPath: string): { removed: boolean; error?: string } {
+  return untrustCAWindows(
+    caCertPath,
+    execWindowsCertutilFromWSL,
+    "certutil.exe could not remove the portless CA from the Windows Root store"
+  );
 }

@@ -1293,7 +1293,8 @@ ${colors.bold("How it works:")}
 ${colors.bold("HTTP/2 + HTTPS (default):")}
   HTTPS with HTTP/2 multiplexing is enabled by default (faster page loads).
   On first use, portless generates a local CA and adds it to your
-  system trust store. No browser warnings. Disable with --no-tls.
+  system trust store. Inside WSL2, it also trusts the CA in the
+  host Windows user store. No browser warnings. Disable with --no-tls.
 
 ${colors.bold("LAN mode:")}
   Use --lan to make services accessible from other devices (phones,
@@ -1460,8 +1461,6 @@ ${colors.bold("Options:")}
   for (const stateDir of stateDirs) {
     const caPath = path.join(stateDir, "ca.pem");
     if (!fs.existsSync(caPath)) continue;
-    const wasTrusted = isCATrusted(stateDir);
-    if (!wasTrusted) continue;
     const untrustResult = untrustCA(stateDir);
     if (untrustResult.removed) {
       console.log(colors.green("Removed local CA from the system trust store."));
